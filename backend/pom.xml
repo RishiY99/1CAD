@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.cad</groupId>
+    <artifactId>draftcore-cad-backend</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>DraftCore CAD Backend</name>
+    <description>Zero-dependency Java 21 modular Web-CAD engine verifying dynamic tool loading, spatial chunking, projection pipeline, OSNAP, DXF/.lin/point I/O, and offline CV sketch-to-CAD.</description>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>21</maven.compiler.release>
+    </properties>
+
+    <!-- Zero external runtime dependencies: runs directly with JDK 21 javac/java -->
+</project>
