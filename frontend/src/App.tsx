@@ -19,17 +19,31 @@ import type {
   ActiveMode,
   BoundingBox,
   CameraState,
+  ChunkCacheStats,
   DirtyReport,
   HistoryState,
   Layer,
   LineEntity,
   LineType,
+  OverviewResponse,
+  PendingLine,
   ProjectionResponse,
   SketchDetectionResult,
   SnapModes,
   SnapResult,
   ToolDescriptor,
 } from './types';
+import { chunkCache, DEFAULT_CACHE_TTL_MS, DEFAULT_CHUNK_SIZE } from './chunkCache';
+import {
+  computeChunkKeysForBox,
+  computeViewportBoxes,
+  OVERVIEW_ZOOM_THRESHOLD,
+  projectChunksLocally,
+} from './localProjector';
+
+// Retry schedule after initial failure: 3 retries at 10s, then 1 final retry at 30s
+const RETRY_DELAYS_MS = [10_000, 10_000, 10_000, 30_000];
+const OVERVIEW_MIN_LINES = 400;
 import { CadCanvas } from './components/CadCanvas';
 import { RightInspector } from './components/RightInspector';
 import { CommandBar } from './components/CommandBar';
@@ -53,6 +67,9 @@ export function App() {
   const [camera, setCamera] = useState<CameraState>({ centerX: 120, centerY: 80, zoom: 2.7 });
   const [viewportSize, setViewportSize] = useState({ w: 900, h: 600 });
   const [projection, setProjection] = useState<ProjectionResponse | null>(null);
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [pendingLines, setPendingLines] = useState<PendingLine[]>([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [layers, setLayers] = useState<Layer[]>([]);
   const [activeLayerId, setActiveLayerId] = useState('WALLS');
@@ -68,6 +85,12 @@ export function App() {
   const [ortho, setOrtho] = useState(false);
   const [annotationScale, setAnnotationScale] = useState(1);
   const [snapModes, setSnapModes] = useState<SnapModes>(DEFAULT_SNAPS);
+
+  const [idbCacheEnabled, setIdbCacheEnabled] = useState(true);
+  const [idbTtlSeconds, setIdbTtlSeconds] = useState(DEFAULT_CACHE_TTL_MS / 1000);
+  const [cacheStats, setCacheStats] = useState<ChunkCacheStats>(() =>
+    chunkCache.getStats(DEFAULT_CACHE_TTL_MS)
+  );
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectedDetail, setSelectedDetail] = useState<{
@@ -95,6 +118,21 @@ export function App() {
   const projReqIdRef = useRef(0);
   const osnapTimerRef = useRef<number | null>(null);
   const spaceDownRef = useRef(false);
+  const serverChunkMetaRef = useRef({ chunkSize: DEFAULT_CHUNK_SIZE, totalChunks: 0, hotChunks: 0, totalLines: 0 });
+  const hasValidatedOnceRef = useRef(false);
+  const pendingMapRef = useRef<Map<string, PendingLine>>(new Map());
+  const retryTimersRef = useRef<Map<string, number>>(new Map());
+  const cameraRef = useRef(camera);
+  const viewportSizeRef = useRef(viewportSize);
+  const annotationScaleRef = useRef(annotationScale);
+  const showChunksRef = useRef(showChunks);
+  const lineToolStateRef = useRef(lineTool?.state);
+
+  useEffect(() => { cameraRef.current = camera; }, [camera]);
+  useEffect(() => { viewportSizeRef.current = viewportSize; }, [viewportSize]);
+  useEffect(() => { annotationScaleRef.current = annotationScale; }, [annotationScale]);
+  useEffect(() => { showChunksRef.current = showChunks; }, [showChunks]);
+  useEffect(() => { lineToolStateRef.current = lineTool?.state; }, [lineTool]);
 
   const logCli = useCallback((msg: string) => {
     setCliHistory((prev) => [...prev.slice(-40), msg]);
@@ -129,31 +167,244 @@ export function App() {
       setLayers(layerRes.layers);
       setActiveLayerId(layerRes.activeLayerId);
       setLinetypes(ltRes.linetypes);
+      serverChunkMetaRef.current = {
+        chunkSize: status.chunks.chunkSize || DEFAULT_CHUNK_SIZE,
+        totalChunks: status.chunks.totalChunks,
+        hotChunks: status.chunks.hotChunks,
+        totalLines: status.chunks.totalLines,
+      };
     } catch (e: any) {
       flashToast(`Backend unreachable: ${e.message}`, true);
     }
   }, [flashToast]);
 
-  const fetchProjection = useCallback(async (cam = camera, size = viewportSize, scale = annotationScale, chunks = showChunks) => {
+  const fetchProjection = useCallback(async (
+    cam = camera,
+    size = viewportSize,
+    scale = annotationScale,
+    chunks = showChunks,
+    options?: { forceRevalidate?: boolean; layersOverride?: Layer[]; linetypesOverride?: LineType[] }
+  ) => {
     const reqId = ++projReqIdRef.current;
+    const activeLayers = options?.layersOverride ?? layers;
+    const activeLinetypes = options?.linetypesOverride ?? linetypes;
+    const ttlMs = idbTtlSeconds * 1000;
+    const forceRevalidate = Boolean(options?.forceRevalidate) || !hasValidatedOnceRef.current;
+
+    if (!idbCacheEnabled) {
+      setOverview(null);
+      try {
+        const resp = await api.project({
+          width: size.w,
+          height: size.h,
+          centerX: cam.centerX,
+          centerY: cam.centerY,
+          zoom: cam.zoom,
+          annotationScale: scale,
+          includeChunkBounds: chunks,
+          lodCulling: true,
+        });
+        if (reqId === projReqIdRef.current) {
+          setProjection(resp);
+        }
+      } catch {
+        // Transient backend restart errors ignored silently during idle polls
+      }
+      return;
+    }
+
     try {
-      const resp = await api.project({
-        width: size.w,
-        height: size.h,
-        centerX: cam.centerX,
-        centerY: cam.centerY,
-        zoom: cam.zoom,
-        annotationScale: scale,
-        includeChunkBounds: chunks,
-        lodCulling: true,
-      });
+      await chunkCache.hydrate(ttlMs);
+      const { viewWorld, clipBox } = computeViewportBoxes(cam, size.w, size.h);
+      const chunkSize = serverChunkMetaRef.current.chunkSize || DEFAULT_CHUNK_SIZE;
+
+      // Option 4: switch to server-computed overview density tiles when zoomed way out on large drawings
+      if (
+        cam.zoom < OVERVIEW_ZOOM_THRESHOLD &&
+        serverChunkMetaRef.current.totalLines > OVERVIEW_MIN_LINES
+      ) {
+        const ov = await api.fetchOverview({
+          minX: clipBox.minX,
+          minY: clipBox.minY,
+          maxX: clipBox.maxX,
+          maxY: clipBox.maxY,
+        });
+        if (reqId === projReqIdRef.current) {
+          const stats = chunkCache.getStats(ttlMs);
+          setOverview(ov);
+          setCacheStats(stats);
+          setProjection({
+            lines: [],
+            points: [],
+            annotations: [],
+            chunks: [],
+            viewportWorld: viewWorld,
+            telemetry: {
+              projectionMs: ov.loadMs,
+              chunkLoadMs: ov.loadMs,
+              visibleChunks: ov.visibleChunks,
+              hotChunks: serverChunkMetaRef.current.hotChunks,
+              totalChunks: ov.totalChunks,
+              rawInChunks: ov.totalLines,
+              projectedLines: ov.tiles.reduce((acc, t) => acc + t.majorLines.length, 0),
+              clippedOut: 0,
+              subPixelCulled: 0,
+              hiddenByLayer: 0,
+              totalLines: ov.totalLines,
+              cacheHits: stats.hits,
+              cacheMisses: stats.misses,
+              lodStride: 1,
+              idbHits: stats.hits,
+              idbMisses: stats.misses,
+              idbCached: stats.cachedChunks,
+              overviewMode: true,
+            },
+          });
+        }
+        return;
+      }
+
       if (reqId === projReqIdRef.current) {
+        setOverview(null);
+      }
+
+      const keys = computeChunkKeysForBox(clipBox, chunkSize);
+
+      // Fast path: serve completely from IndexedDB mirror with zero network call
+      if (keys !== null && !forceRevalidate) {
+        const lookup = chunkCache.lookupSync(keys, ttlMs);
+        if (lookup.missingKeys.length === 0) {
+          chunkCache.recordHits(lookup.fresh.size);
+          const stats = chunkCache.getStats(ttlMs);
+          if (reqId === projReqIdRef.current) {
+            const resp = projectChunksLocally(
+              Array.from(lookup.fresh.values()),
+              cam,
+              size.w,
+              size.h,
+              scale,
+              chunks,
+              activeLayers,
+              activeLinetypes,
+              {
+                totalChunks: serverChunkMetaRef.current.totalChunks,
+                hotChunks: serverChunkMetaRef.current.hotChunks,
+                totalLines: serverChunkMetaRef.current.totalLines,
+                chunkLoadMs: 0,
+                idbHits: stats.hits,
+                idbMisses: stats.misses,
+                idbCached: stats.cachedChunks,
+              }
+            );
+            setProjection(resp);
+            setCacheStats(stats);
+          }
+          return;
+        }
+      }
+
+      // Send known chunk versions so unchanged chunks return zero geometry bytes
+      const knownVersions = keys ? chunkCache.getKnownVersions(keys, ttlMs) : {};
+      const fetchRes = await api.fetchChunks({
+        minX: clipBox.minX,
+        minY: clipBox.minY,
+        maxX: clipBox.maxX,
+        maxY: clipBox.maxY,
+        knownVersions,
+        epoch: chunkCache.getEpoch(),
+      });
+      hasValidatedOnceRef.current = true;
+
+      serverChunkMetaRef.current = {
+        chunkSize: fetchRes.chunkSize || DEFAULT_CHUNK_SIZE,
+        totalChunks: fetchRes.totalChunks,
+        hotChunks: fetchRes.hotChunks,
+        totalLines: fetchRes.totalLines,
+      };
+
+      const epochReset = await chunkCache.setEpoch(fetchRes.epoch);
+      if (epochReset) {
+        // Drawing was replaced; re-fetch without stale known versions
+        const freshRes = await api.fetchChunks({
+          minX: clipBox.minX,
+          minY: clipBox.minY,
+          maxX: clipBox.maxX,
+          maxY: clipBox.maxY,
+          knownVersions: {},
+          epoch: fetchRes.epoch,
+        });
+        await chunkCache.putChunks(freshRes.chunks, freshRes.epoch, ttlMs);
+        if (keys) {
+          chunkCache.markEmptyKeys(keys, new Set(freshRes.visibleKeys));
+        }
+        chunkCache.recordMisses(freshRes.chunks.length);
+        const stats = chunkCache.getStats(ttlMs);
+        if (reqId === projReqIdRef.current) {
+          const resp = projectChunksLocally(
+            chunkCache.getChunksSnapshot(freshRes.visibleKeys),
+            cam,
+            size.w,
+            size.h,
+            scale,
+            chunks,
+            activeLayers,
+            activeLinetypes,
+            {
+              totalChunks: freshRes.totalChunks,
+              hotChunks: freshRes.hotChunks,
+              totalLines: freshRes.totalLines,
+              chunkLoadMs: freshRes.loadMs,
+              idbHits: stats.hits,
+              idbMisses: stats.misses,
+              idbCached: stats.cachedChunks,
+            }
+          );
+          setProjection(resp);
+          setCacheStats(stats);
+        }
+        return;
+      }
+
+      if (fetchRes.chunks.length > 0) {
+        await chunkCache.putChunks(fetchRes.chunks, fetchRes.epoch, ttlMs);
+        chunkCache.recordMisses(fetchRes.chunks.length);
+      }
+      if (fetchRes.notModifiedKeys.length > 0) {
+        await chunkCache.touchChunks(fetchRes.notModifiedKeys);
+        chunkCache.recordHits(fetchRes.notModifiedKeys.length);
+      }
+      if (keys) {
+        chunkCache.markEmptyKeys(keys, new Set(fetchRes.visibleKeys));
+      }
+
+      const stats = chunkCache.getStats(ttlMs);
+      if (reqId === projReqIdRef.current) {
+        const resp = projectChunksLocally(
+          chunkCache.getChunksSnapshot(fetchRes.visibleKeys),
+          cam,
+          size.w,
+          size.h,
+          scale,
+          chunks,
+          activeLayers,
+          activeLinetypes,
+          {
+            totalChunks: fetchRes.totalChunks,
+            hotChunks: fetchRes.hotChunks,
+            totalLines: fetchRes.totalLines,
+            chunkLoadMs: fetchRes.loadMs,
+            idbHits: stats.hits,
+            idbMisses: stats.misses,
+            idbCached: stats.cachedChunks,
+          }
+        );
         setProjection(resp);
+        setCacheStats(stats);
       }
     } catch {
       // Transient backend restart errors ignored silently during idle polls
     }
-  }, [camera, viewportSize, annotationScale, showChunks]);
+  }, [camera, viewportSize, annotationScale, showChunks, idbCacheEnabled, idbTtlSeconds, layers, linetypes]);
 
   const refreshSelectedDetail = useCallback(async (ids: Set<string>) => {
     if (ids.size !== 1) {
@@ -198,16 +449,20 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [camera, viewportSize, annotationScale, showChunks, fetchProjection]);
 
-  // Poll dynamic tool lifecycle so auto-unload countdown stays live
+  // Poll dynamic tool lifecycle and prune expired IndexedDB chunks so counts stay live
   useEffect(() => {
     const iv = window.setInterval(async () => {
+      const pruned = chunkCache.pruneExpired(idbTtlSeconds * 1000);
+      if (pruned > 0) {
+        setCacheStats(chunkCache.getStats(idbTtlSeconds * 1000));
+      }
       try {
         const { tools } = await api.tools();
         setLineTool(tools.find((t) => t.id === 'line') || null);
       } catch {}
     }, 2000);
     return () => window.clearInterval(iv);
-  }, []);
+  }, [idbTtlSeconds]);
 
   useEffect(() => {
     void refreshSelectedDetail(selectedIds);
@@ -227,26 +482,173 @@ export function App() {
     }
   }, [logCli]);
 
-  const handleCommitLine = useCallback(async (x1: number, y1: number, x2: number, y2: number, applyOrtho = ortho) => {
-    if (Math.hypot(x2 - x1, y2 - y1) < 1e-4) return;
+  // Update countdown ticker every 1s only while uncommitted lines exist
+  useEffect(() => {
+    if (pendingLines.length === 0) return;
+    const iv = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(iv);
+  }, [pendingLines.length]);
+
+  // Clear scheduled retry timers on unmount
+  useEffect(() => {
+    const timers = retryTimersRef.current;
+    return () => {
+      for (const id of timers.values()) window.clearTimeout(id);
+      timers.clear();
+    };
+  }, []);
+
+  const syncPendingState = useCallback(() => {
+    setPendingLines(Array.from(pendingMapRef.current.values()));
+  }, []);
+
+  const attemptCommitLine = useCallback(async (clientOpId: string, retryIndex = 0) => {
+    const item = pendingMapRef.current.get(clientOpId);
+    if (!item) return;
+
+    const existingTimer = retryTimersRef.current.get(clientOpId);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      retryTimersRef.current.delete(clientOpId);
+    }
+
+    const updatedAttempt: PendingLine = {
+      ...item,
+      status: retryIndex === 0 ? 'pending' : 'retrying',
+      attempts: retryIndex + 1,
+      nextRetryAt: null,
+    };
+    pendingMapRef.current.set(clientOpId, updatedAttempt);
+    syncPendingState();
+
     try {
-      const wasUnloaded = lineTool?.state === 'UNLOADED';
-      const res = await api.executeLine({ x1, y1, x2, y2, ortho: applyOrtho, layerId: activeLayerId });
+      const wasUnloaded = lineToolStateRef.current === 'UNLOADED';
+      const res = await api.executeLine({
+        x1: item.x1,
+        y1: item.y1,
+        x2: item.x2,
+        y2: item.y2,
+        ortho: item.ortho,
+        layerId: item.layerId,
+        clientOpId,
+      });
+
+      pendingMapRef.current.delete(clientOpId);
+      syncPendingState();
+
       setLineTool(res.tool);
       setHistoryState(res.history);
       setDirtyReport(res.dirtyReport);
-      setLineAnchor({ x: res.entity.x2, y: res.entity.y2 });
       if (wasUnloaded) {
         logCli(`Dynamic plugin loaded: ${res.tool.classLoaderTag} in ${res.tool.lastLoadMs.toFixed(2)}ms`);
         flashToast(`LINE module dynamically loaded (${res.tool.classLoaderTag})`);
       }
       logCli(`LINE (${res.entity.x1.toFixed(1)},${res.entity.y1.toFixed(1)}) → (${res.entity.x2.toFixed(1)},${res.entity.y2.toFixed(1)}) [dirty: ${res.dirtyReport.recalculatedEntities}/${res.dirtyReport.totalEntities}]`);
-      await fetchProjection();
+      await fetchProjection(
+        cameraRef.current,
+        viewportSizeRef.current,
+        annotationScaleRef.current,
+        showChunksRef.current,
+        { forceRevalidate: true }
+      );
     } catch (e: any) {
-      flashToast(e.message, true);
-      logCli(`Error: ${e.message}`);
+      const errMsg = e?.message || 'Network error';
+      if (retryIndex < RETRY_DELAYS_MS.length) {
+        const delay = RETRY_DELAYS_MS[retryIndex];
+        pendingMapRef.current.set(clientOpId, {
+          ...item,
+          status: 'retrying',
+          attempts: retryIndex + 1,
+          nextRetryAt: Date.now() + delay,
+          lastError: errMsg,
+        });
+        syncPendingState();
+        logCli(`LINE save failed (${errMsg}). Retry ${retryIndex + 1}/${RETRY_DELAYS_MS.length} in ${delay / 1000}s...`);
+        const tid = window.setTimeout(() => {
+          retryTimersRef.current.delete(clientOpId);
+          void attemptCommitLine(clientOpId, retryIndex + 1);
+        }, delay);
+        retryTimersRef.current.set(clientOpId, tid);
+      } else {
+        // Exhausted 3×10s + 30s retries: show error, NEVER clear the line from canvas
+        pendingMapRef.current.set(clientOpId, {
+          ...item,
+          status: 'failed',
+          attempts: retryIndex + 1,
+          nextRetryAt: null,
+          lastError: errMsg,
+        });
+        syncPendingState();
+        flashToast(`Failed to save line after retries (kept on canvas): ${errMsg}`, true);
+        logCli(`ERROR: Line (${item.x1.toFixed(1)},${item.y1.toFixed(1)})→(${item.x2.toFixed(1)},${item.y2.toFixed(1)}) not committed after retries (${errMsg}). Kept on canvas.`);
+      }
     }
-  }, [activeLayerId, ortho, lineTool, fetchProjection, flashToast, logCli]);
+  }, [fetchProjection, flashToast, logCli, syncPendingState]);
+
+  const handleCommitLine = useCallback((x1: number, y1: number, x2: number, y2: number, applyOrtho = ortho) => {
+    let fx2 = x2;
+    let fy2 = y2;
+    if (applyOrtho) {
+      if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) fy2 = y1;
+      else fx2 = x1;
+    }
+    if (Math.hypot(fx2 - x1, fy2 - y1) < 1e-4) return;
+
+    const layer = layers.find((l) => l.id === activeLayerId);
+    const clientOpId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `op-${crypto.randomUUID()}`
+        : `op-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const pending: PendingLine = {
+      clientOpId,
+      x1,
+      y1,
+      x2: fx2,
+      y2: fy2,
+      ortho: applyOrtho,
+      layerId: activeLayerId,
+      color: layer?.color || '#38bdf8',
+      status: 'pending',
+      attempts: 0,
+      nextRetryAt: null,
+      lastError: null,
+    };
+
+    // Option 1: draw optimistically right away and advance anchor for instant chaining
+    pendingMapRef.current.set(clientOpId, pending);
+    syncPendingState();
+    setLineAnchor({ x: fx2, y: fy2 });
+
+    void attemptCommitLine(clientOpId, 0);
+  }, [activeLayerId, attemptCommitLine, layers, ortho, syncPendingState]);
+
+  const handleRetryFailedLines = useCallback(() => {
+    for (const [id, item] of pendingMapRef.current.entries()) {
+      if (item.status === 'failed') {
+        void attemptCommitLine(id, 0);
+      }
+    }
+  }, [attemptCommitLine]);
+
+  const handleDiscardFailedLines = useCallback(() => {
+    let removed = 0;
+    for (const [id, item] of Array.from(pendingMapRef.current.entries())) {
+      if (item.status === 'failed') {
+        const tid = retryTimersRef.current.get(id);
+        if (tid !== undefined) {
+          window.clearTimeout(tid);
+          retryTimersRef.current.delete(id);
+        }
+        pendingMapRef.current.delete(id);
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      syncPendingState();
+      logCli(`Discarded ${removed} uncommitted line(s).`);
+    }
+  }, [logCli, syncPendingState]);
 
   const handleUndo = useCallback(async () => {
     const r = await api.undo();
@@ -257,8 +659,8 @@ export function App() {
     setHistoryState(r.history);
     setDirtyReport(r.dirtyReport);
     setSelectedIds(new Set());
-    await fetchProjection();
-  }, [fetchProjection, flashToast, logCli]);
+    await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
+  }, [camera, viewportSize, annotationScale, showChunks, fetchProjection, flashToast, logCli]);
 
   const handleRedo = useCallback(async () => {
     const r = await api.redo();
@@ -268,8 +670,8 @@ export function App() {
     }
     setHistoryState(r.history);
     setDirtyReport(r.dirtyReport);
-    await fetchProjection();
-  }, [fetchProjection, flashToast, logCli]);
+    await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
+  }, [camera, viewportSize, annotationScale, showChunks, fetchProjection, flashToast, logCli]);
 
   const handleDeleteSelected = useCallback(async () => {
     if (selectedIds.size === 0) return;
@@ -278,8 +680,8 @@ export function App() {
     setHistoryState(res.history);
     setDirtyReport(res.dirtyReport);
     logCli(`DELETE: Removed ${res.deletedCount} entity(ies).`);
-    await fetchProjection();
-  }, [selectedIds, fetchProjection, logCli]);
+    await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
+  }, [selectedIds, camera, viewportSize, annotationScale, showChunks, fetchProjection, logCli]);
 
   const handleZoomExtents = useCallback(async () => {
     const { extents } = await api.extents();
@@ -293,6 +695,7 @@ export function App() {
     try {
       const res = await api.stressTest(count, pattern);
       setSelectedIds(new Set());
+      hasValidatedOnceRef.current = false;
       fitExtents(res.extents);
       await refreshMetadata();
       // Slight delay ensures projection updates with new extents
@@ -306,6 +709,7 @@ export function App() {
   const handleSketchCommit = useCallback(async (detection: SketchDetectionResult, layerId: string) => {
     const res = await api.commitSketch(detection.invocations, layerId);
     setLineTool(res.tool);
+    hasValidatedOnceRef.current = false;
     await refreshMetadata();
     fitExtents(res.extents);
     logCli(`SKETCH→CAD: Reconstructed ${res.reconstructedCount} lines via dynamic LINE tool on layer ${layerId}.`);
@@ -444,7 +848,7 @@ export function App() {
         setLineAnchor(pt);
         logCli(`LINE start: (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) — click next point or right-click/Esc to finish.`);
       } else {
-        await handleCommitLine(lineAnchor.x, lineAnchor.y, pt.x, pt.y);
+        handleCommitLine(lineAnchor.x, lineAnchor.y, pt.x, pt.y);
       }
       return;
     }
@@ -465,7 +869,7 @@ export function App() {
         });
         setDimAnchor(null);
         logCli(`DIMENSION added (${res.annotation.id}).`);
-        await fetchProjection();
+        await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
         await refreshMetadata();
       }
       return;
@@ -485,7 +889,7 @@ export function App() {
           layerId: 'ANNOT',
         });
         logCli(`TEXT annotation "${label.trim()}" placed.`);
-        await fetchProjection();
+        await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
         await refreshMetadata();
       }
       return;
@@ -579,15 +983,15 @@ export function App() {
       if (res.type === 'EXTENTS' && res.extents) {
         fitExtents(res.extents);
         await refreshMetadata();
-        await fetchProjection();
+        await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
       } else if (res.type === 'REFRESH' || res.type === 'STATUS') {
         await refreshMetadata();
-        await fetchProjection();
+        await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
       }
     } catch (e: any) {
       logCli(`Error: ${e.message}`);
     }
-  }, [activateMode, fetchProjection, fitExtents, handleCommitLine, lineAnchor, logCli, mode, ortho, refreshMetadata, showChunks, showGrid, snapModes.enabled]);
+  }, [activateMode, annotationScale, camera, fetchProjection, fitExtents, handleCommitLine, lineAnchor, logCli, mode, ortho, refreshMetadata, showChunks, showGrid, snapModes.enabled, viewportSize]);
 
   const promptLabel =
     mode === 'line'
@@ -692,6 +1096,7 @@ export function App() {
                 <button className="popover-item" onClick={async () => {
                   setShowStressMenu(false);
                   const r = await api.loadSample();
+                  hasValidatedOnceRef.current = false;
                   fitExtents(r.extents);
                   await refreshMetadata();
                   logCli('Loaded starter studio blueprint.');
@@ -745,6 +1150,8 @@ export function App() {
         <div style={{ flex: 1, position: 'relative', display: 'flex', minWidth: 0 }}>
           <CadCanvas
             projection={projection}
+            overview={overview}
+            pendingLines={pendingLines}
             camera={camera}
             mode={mode}
             showGrid={showGrid}
@@ -767,7 +1174,15 @@ export function App() {
 
           <div className="canvas-banner">
             <span>Mode: <strong>{mode.toUpperCase()}</strong></span>
-            {projection?.telemetry && (
+            {overview && (
+              <span style={{ color: '#fbbf24' }}>LOD: <strong>OVERVIEW ({overview.visibleChunks} tiles)</strong></span>
+            )}
+            {pendingLines.length > 0 && (
+              <span style={{ color: pendingLines.some((p) => p.status === 'failed') ? '#ef4444' : '#f59e0b' }}>
+                Unsynced: <strong>{pendingLines.length}</strong>
+              </span>
+            )}
+            {projection?.telemetry && !overview && (
               <>
                 <span>Culled: <strong>{projection.telemetry.clippedOut + projection.telemetry.subPixelCulled}</strong></span>
                 {snap?.snapped && <span>OSNAP: <strong>{snap.type}</strong> ({snap.queryMs.toFixed(2)}ms)</span>}
@@ -802,6 +1217,35 @@ export function App() {
             setLineTool(tools.find((t) => t.id === 'line') || null);
             logCli(`Tool idle auto-unload TTL set to ${sec}s.`);
           }}
+          idbCacheEnabled={idbCacheEnabled}
+          idbTtlSeconds={idbTtlSeconds}
+          cacheStats={cacheStats}
+          onToggleIdbCache={() => {
+            setIdbCacheEnabled((prev) => {
+              const next = !prev;
+              logCli(`IndexedDB chunk cache ${next ? 'ENABLED' : 'BYPASSED (backend projection)'}.`);
+              flashToast(next ? 'IDB chunk cache enabled' : 'Using direct backend projection');
+              return next;
+            });
+          }}
+          onChangeIdbTtl={(sec) => {
+            setIdbTtlSeconds(sec);
+            const pruned = chunkCache.pruneExpired(sec * 1000);
+            setCacheStats(chunkCache.getStats(sec * 1000));
+            logCli(`Chunk cache TTL set to ${sec}s${pruned > 0 ? ` (pruned ${pruned} expired)` : ''}.`);
+          }}
+          onClearIdbCache={async () => {
+            await chunkCache.clearAll();
+            hasValidatedOnceRef.current = false;
+            setCacheStats(chunkCache.getStats(idbTtlSeconds * 1000));
+            logCli('Cleared temporary IndexedDB chunk cache.');
+            flashToast('IndexedDB chunk cache cleared');
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
+          }}
+          pendingLines={pendingLines}
+          nowTick={nowTick}
+          onRetryFailedLines={handleRetryFailedLines}
+          onDiscardFailedLines={handleDiscardFailedLines}
           selectedEntity={selectedDetail}
           selectedCount={selectedIds.size}
           onUpdateLine={async (id, patch) => {
@@ -809,7 +1253,7 @@ export function App() {
             setHistoryState(res.history);
             setDirtyReport(res.dirtyReport);
             await refreshSelectedDetail(selectedIds);
-            await fetchProjection();
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
           }}
           onDeleteSelected={() => void handleDeleteSelected()}
           layers={layers}
@@ -822,7 +1266,7 @@ export function App() {
           onToggleLayerVisible={async (layer) => {
             const res = await api.updateLayer(layer.id, { ...layer, visible: !layer.visible });
             setLayers(res.layers);
-            await fetchProjection();
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { layersOverride: res.layers });
           }}
           onToggleLayerLocked={async (layer) => {
             const res = await api.updateLayer(layer.id, { ...layer, locked: !layer.locked });
@@ -831,7 +1275,7 @@ export function App() {
           onUpdateLayerStyle={async (layer, patch) => {
             const res = await api.updateLayer(layer.id, { ...layer, ...patch });
             setLayers(res.layers);
-            await fetchProjection();
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { layersOverride: res.layers });
           }}
           onCreateLayer={async (name, color, linetype) => {
             const res = await api.createLayer({ name, color, linetype, visible: true, locked: false, lineweight: 1.3 });
@@ -844,7 +1288,7 @@ export function App() {
             const res = await api.deleteLayer(id);
             setLayers(res.layers);
             setActiveLayerId(res.activeLayerId);
-            await fetchProjection();
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { layersOverride: res.layers });
           }}
           snapModes={snapModes}
           onChangeSnapModes={setSnapModes}
@@ -885,7 +1329,7 @@ export function App() {
             logCli(message);
             await refreshMetadata();
             if (extents) fitExtents(extents);
-            await fetchProjection();
+            await fetchProjection(camera, viewportSize, annotationScale, showChunks, { forceRevalidate: true });
           }}
         />
       )}

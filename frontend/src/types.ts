@@ -118,6 +118,108 @@ export interface ProjectionTelemetry {
   cacheHits: number;
   cacheMisses: number;
   lodStride: number;
+  idbHits?: number;
+  idbMisses?: number;
+  idbCached?: number;
+  overviewMode?: boolean;
+}
+
+export interface PendingLine {
+  clientOpId: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  ortho: boolean;
+  layerId: string;
+  color: string;
+  status: 'pending' | 'retrying' | 'failed';
+  attempts: number;
+  nextRetryAt: number | null;
+  lastError: string | null;
+}
+
+export interface OverviewTile {
+  key: string;
+  version: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  lineCount: number;
+  color: string;
+  bins: [number, number, number][];
+  majorLines: [number, number, number, number][];
+}
+
+export interface OverviewResponse {
+  epoch: number;
+  chunkSize: number;
+  gridResolution: number;
+  totalChunks: number;
+  totalLines: number;
+  visibleChunks: number;
+  loadMs: number;
+  tiles: OverviewTile[];
+}
+
+export interface PointEntity {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  label: string;
+  layerId: string;
+}
+
+export interface AnnotationEntity {
+  id: string;
+  kind: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  offset: number;
+  text: string | null;
+  baseHeight: number;
+  layerId: string;
+}
+
+export interface ChunkPayload {
+  key: string;
+  cx: number;
+  cy: number;
+  version: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  lines: LineEntity[];
+  points: PointEntity[];
+  annotations: AnnotationEntity[];
+}
+
+export interface ChunkFetchResponse {
+  epoch: number;
+  chunkSize: number;
+  totalChunks: number;
+  hotChunks: number;
+  totalLines: number;
+  loadMs: number;
+  serverCacheHits: number;
+  serverCacheMisses: number;
+  visibleKeys: string[];
+  notModifiedKeys: string[];
+  chunks: ChunkPayload[];
+}
+
+export interface ChunkCacheStats {
+  backend: 'indexeddb' | 'memory';
+  cachedChunks: number;
+  approxBytes: number;
+  hits: number;
+  misses: number;
+  epoch: number | null;
 }
 
 export interface ProjectionResponse {

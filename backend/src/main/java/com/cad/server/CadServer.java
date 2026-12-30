@@ -2,6 +2,7 @@ package com.cad.server;
 
 import com.cad.engine.OsnapEngine;
 import com.cad.model.AnnotationEntity;
+import com.cad.model.BoundingBox;
 import com.cad.model.Layer;
 import com.cad.model.LineType;
 import com.cad.pipeline.ProjectionPipeline;
@@ -105,6 +106,35 @@ public class CadServer {
                 req.includeChunkBounds = boolObj(b.get("includeChunkBounds"), true);
                 req.lodCulling = boolObj(b.get("lodCulling"), true);
                 sendJson(ex, 200, engine.projectViewport(req));
+                return;
+            }
+            if ("POST".equals(method) && path.equals("/api/chunks/fetch")) {
+                Map<String, Object> b = readMap(ex);
+                double minX = num(b, "minX", -200);
+                double minY = num(b, "minY", -200);
+                double maxX = num(b, "maxX", 200);
+                double maxY = num(b, "maxY", 200);
+                BoundingBox box = new BoundingBox(Math.min(minX, maxX), Math.min(minY, maxY), Math.max(minX, maxX), Math.max(minY, maxY));
+                Long clientEpoch = b.get("epoch") instanceof Number n ? n.longValue() : null;
+                Map<String, Long> knownVersions = new HashMap<>();
+                if (b.get("knownVersions") instanceof Map<?, ?> raw) {
+                    for (Map.Entry<?, ?> entry : raw.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() instanceof Number vn) {
+                            knownVersions.put(String.valueOf(entry.getKey()), vn.longValue());
+                        }
+                    }
+                }
+                sendJson(ex, 200, engine.fetchChunks(box, knownVersions, clientEpoch));
+                return;
+            }
+            if ("POST".equals(method) && path.equals("/api/chunks/overview")) {
+                Map<String, Object> b = readMap(ex);
+                double minX = num(b, "minX", -5000);
+                double minY = num(b, "minY", -5000);
+                double maxX = num(b, "maxX", 5000);
+                double maxY = num(b, "maxY", 5000);
+                BoundingBox box = new BoundingBox(Math.min(minX, maxX), Math.min(minY, maxY), Math.max(minX, maxX), Math.max(minY, maxY));
+                sendJson(ex, 200, engine.fetchOverview(box));
                 return;
             }
             if ("POST".equals(method) && path.equals("/api/osnap")) {

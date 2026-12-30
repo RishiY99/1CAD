@@ -43,6 +43,15 @@ public class CadEngine {
     private final Map<String, Layer> layers = new LinkedHashMap<>();
     private final Map<String, LineType> linetypes = new LinkedHashMap<>();
     private final Map<String, Object> meta = new ConcurrentHashMap<>();
+    // Bounded idempotency map so retried line commits never duplicate geometry
+    private final Map<String, LineEntity> recentClientOps = Collections.synchronizedMap(
+            new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, LineEntity> eldest) {
+                    return size() > 512;
+                }
+            }
+    );
 
     private volatile String activeLayerId = "WALLS";
 
@@ -115,6 +124,21 @@ public class CadEngine {
 
     // ---- Dynamic Tool Execution ----
     public synchronized Map<String, Object> executeLineTool(Map<String, Object> params) {
+        String clientOpId = (params != null && params.get("clientOpId") instanceof String op && !op.isBlank())
+                ? op.trim() : null;
+        if (clientOpId != null) {
+            LineEntity already = recentClientOps.get(clientOpId);
+            if (already != null && store.getLine(already.id) != null) {
+                Map<String, Object> dup = new LinkedHashMap<>();
+                dup.put("entity", already);
+                dup.put("tool", toolManager.getTool("line"));
+                dup.put("dirtyReport", dirtyEngine.getLastReport());
+                dup.put("history", historySnapshot());
+                dup.put("deduplicated", true);
+                return dup;
+            }
+        }
+
         CadToolModule mod = toolManager.acquire("line");
         String id = "ln-" + UUID.randomUUID().toString().substring(0, 8);
         String targetLayer = activeLayerId;
@@ -138,6 +162,10 @@ public class CadEngine {
                 dirtyEngine.processDirtyRegions();
             }
         });
+
+        if (clientOpId != null) {
+            recentClientOps.put(clientOpId, created);
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("entity", created);
@@ -341,9 +369,19 @@ public class CadEngine {
         return out;
     }
 
-    // ---- Viewport Projection & OSNAP ----
+    // ---- Viewport Projection, Chunk Fetch & OSNAP ----
     public ProjectionPipeline.ProjectionResponse projectViewport(ProjectionPipeline.ViewportRequest req) {
         return projection.project(req, layers, linetypes);
+    }
+
+    public SpatialChunkStore.ChunkFetchResult fetchChunks(BoundingBox viewport,
+                                                          Map<String, Long> knownVersions,
+                                                          Long clientEpoch) {
+        return store.fetchChunksForViewport(viewport, knownVersions, clientEpoch);
+    }
+
+    public SpatialChunkStore.OverviewResult fetchOverview(BoundingBox viewport) {
+        return store.fetchOverviewTiles(viewport, layers);
     }
 
     public OsnapEngine.SnapResult queryOsnap(double wx, double wy, double apertureWorld,
@@ -392,6 +430,7 @@ public class CadEngine {
         if (layer.linetype == null || layer.linetype.isBlank()) layer.linetype = "CONTINUOUS";
         if (layer.lineweight <= 0) layer.lineweight = 1.2;
         layers.put(layer.id, layer);
+        store.invalidateOverviewCache();
         return layer;
     }
 
@@ -401,6 +440,7 @@ public class CadEngine {
         if (removed != null && id.equals(activeLayerId)) {
             activeLayerId = layers.keySet().iterator().next();
         }
+        if (removed != null) store.invalidateOverviewCache();
         return removed != null;
     }
 

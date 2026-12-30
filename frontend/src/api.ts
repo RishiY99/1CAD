@@ -1,9 +1,11 @@
 import type {
   BoundingBox,
+  ChunkFetchResponse,
   EngineStatus,
   Layer,
   LineEntity,
   LineType,
+  OverviewResponse,
   ProjectionResponse,
   SketchDetectionResult,
   SketchInvocation,
@@ -48,8 +50,9 @@ export const api = {
     ortho?: boolean;
     layerId?: string;
     linetype?: string;
+    clientOpId?: string;
   }) =>
-    jsonFetch<{ entity: LineEntity; tool: ToolDescriptor; dirtyReport: any; history: any }>(
+    jsonFetch<{ entity: LineEntity; tool: ToolDescriptor; dirtyReport: any; history: any; deduplicated?: boolean }>(
       '/api/tools/line/execute',
       { method: 'POST', body: JSON.stringify(params) }
     ),
@@ -66,6 +69,30 @@ export const api = {
     lodCulling: boolean;
   }) =>
     jsonFetch<ProjectionResponse>('/api/viewport/project', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  fetchChunks: (payload: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    knownVersions?: Record<string, number>;
+    epoch?: number | null;
+  }) =>
+    jsonFetch<ChunkFetchResponse>('/api/chunks/fetch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  fetchOverview: (payload: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  }) =>
+    jsonFetch<OverviewResponse>('/api/chunks/overview', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

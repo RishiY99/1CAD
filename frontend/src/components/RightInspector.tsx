@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Cpu,
+  Database,
   Eye,
   EyeOff,
   Lock,
@@ -9,10 +10,12 @@ import {
   Unlock,
 } from 'lucide-react';
 import type {
+  ChunkCacheStats,
   DirtyReport,
   Layer,
   LineEntity,
   LineType,
+  PendingLine,
   SnapModes,
   ToolDescriptor,
 } from '../types';
@@ -23,6 +26,18 @@ interface RightInspectorProps {
   onLoadTool: () => void;
   onUnloadTool: () => void;
   onChangeTtl: (sec: number) => void;
+
+  idbCacheEnabled: boolean;
+  idbTtlSeconds: number;
+  cacheStats: ChunkCacheStats;
+  onToggleIdbCache: () => void;
+  onChangeIdbTtl: (sec: number) => void;
+  onClearIdbCache: () => void;
+
+  pendingLines: PendingLine[];
+  nowTick: number;
+  onRetryFailedLines: () => void;
+  onDiscardFailedLines: () => void;
 
   selectedEntity: { entity: LineEntity; length: number; angleDeg: number; chunks: string[] } | null;
   selectedCount: number;
@@ -51,6 +66,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onLoadTool,
   onUnloadTool,
   onChangeTtl,
+  idbCacheEnabled,
+  idbTtlSeconds,
+  cacheStats,
+  onToggleIdbCache,
+  onChangeIdbTtl,
+  onClearIdbCache,
+  pendingLines,
+  nowTick,
+  onRetryFailedLines,
+  onDiscardFailedLines,
   selectedEntity,
   selectedCount,
   onUpdateLine,
@@ -139,6 +164,111 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           )}
         </div>
       </div>
+
+      {/* Temporary IndexedDB Chunk Cache */}
+      <div className="inspector-section">
+        <div className="section-header">
+          <span className="section-title" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            <Database size={12} /> Chunk Cache ({cacheStats.backend === 'indexeddb' ? 'IDB' : 'RAM'})
+          </span>
+          <select
+            className="cad-select"
+            style={{ height: 22, fontSize: 10.5, padding: '0 4px' }}
+            value={idbTtlSeconds}
+            onChange={(e) => onChangeIdbTtl(Number(e.target.value))}
+            title="Temporary cache retention TTL"
+          >
+            <option value={30}>TTL 30s</option>
+            <option value={120}>TTL 2m</option>
+            <option value={300}>TTL 5m</option>
+            <option value={600}>TTL 10m</option>
+          </select>
+        </div>
+
+        <div className="module-card">
+          <div className="module-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <span className={`status-dot ${idbCacheEnabled ? 'loaded' : 'unloaded'}`} />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 12 }}>
+                  {idbCacheEnabled ? 'Caching Enabled' : 'Bypassed'}
+                </div>
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--text-muted)' }}>
+                  {cacheStats.cachedChunks} chunk{cacheStats.cachedChunks === 1 ? '' : 's'} · {(cacheStats.approxBytes / 1024).toFixed(1)} KB
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className={`cad-btn ${idbCacheEnabled ? 'active' : 'outlined'}`}
+                style={{ height: 24, fontSize: 10.5, padding: '0 7px' }}
+                onClick={onToggleIdbCache}
+              >
+                {idbCacheEnabled ? 'ON' : 'OFF'}
+              </button>
+              <button
+                className="cad-btn outlined"
+                style={{ height: 24, fontSize: 10.5, padding: '0 7px' }}
+                onClick={onClearIdbCache}
+                title="Clear temporary cached chunks from IndexedDB"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div className="module-meta">
+            <span>Hits: <strong>{cacheStats.hits}</strong></span>
+            <span>Misses: <strong>{cacheStats.misses}</strong></span>
+            <span>Epoch: <strong>{cacheStats.epoch ?? '-'}</strong></span>
+          </div>
+        </div>
+      </div>
+
+      {/* Pending / Failed Sync Queue (shown only when uncommitted lines exist) */}
+      {pendingLines.length > 0 && (() => {
+        const failedCount = pendingLines.filter((p) => p.status === 'failed').length;
+        const retrying = pendingLines.filter((p) => p.status === 'retrying');
+        const nextRetryMs = retrying.reduce<number | null>((min, p) => {
+          if (p.nextRetryAt === null) return min;
+          return min === null ? p.nextRetryAt : Math.min(min, p.nextRetryAt);
+        }, null);
+        const countdownSec = nextRetryMs !== null ? Math.max(0, Math.ceil((nextRetryMs - nowTick) / 1000)) : null;
+
+        return (
+          <div className="inspector-section">
+            <div className="section-header">
+              <span className="section-title" style={{ color: failedCount > 0 ? '#ef4444' : '#f59e0b' }}>
+                Unsynced Lines ({pendingLines.length})
+              </span>
+            </div>
+            <div className="module-card" style={{ borderColor: failedCount > 0 ? 'rgba(239,68,68,0.45)' : 'rgba(245,158,11,0.45)' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                {failedCount > 0
+                  ? `${failedCount} line(s) failed to save — kept on canvas.`
+                  : countdownSec !== null
+                    ? `Retrying in ${countdownSec}s...`
+                    : 'Saving to server...'}
+              </div>
+              <div className="module-meta" style={{ marginBottom: failedCount > 0 ? 8 : 0 }}>
+                <span>Pending: <strong>{pendingLines.filter((p) => p.status === 'pending').length}</strong></span>
+                <span>Retrying: <strong>{retrying.length}</strong></span>
+                <span style={{ color: failedCount > 0 ? '#ef4444' : undefined }}>Failed: <strong>{failedCount}</strong></span>
+              </div>
+              {failedCount > 0 && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button className="cad-btn primary" style={{ flex: 1, height: 24, fontSize: 11 }} onClick={onRetryFailedLines}>
+                    Retry All
+                  </button>
+                  <button className="cad-btn danger" style={{ height: 24, fontSize: 11 }} onClick={onDiscardFailedLines}>
+                    Discard
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Properties Panel (3b) */}
       <div className="inspector-section">

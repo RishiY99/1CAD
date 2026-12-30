@@ -2,12 +2,16 @@ import React, { useEffect, useRef } from 'react';
 import type {
   ActiveMode,
   CameraState,
+  OverviewResponse,
+  PendingLine,
   ProjectionResponse,
   SnapResult,
 } from '../types';
 
 interface CadCanvasProps {
   projection: ProjectionResponse | null;
+  overview: OverviewResponse | null;
+  pendingLines: PendingLine[];
   camera: CameraState;
   mode: ActiveMode;
   showGrid: boolean;
@@ -30,6 +34,8 @@ interface CadCanvasProps {
 
 export const CadCanvas: React.FC<CadCanvasProps> = ({
   projection,
+  overview,
+  pendingLines,
   camera,
   mode,
   showGrid,
@@ -170,8 +176,60 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.restore();
     }
 
-    // 4. Projected Lines from Java 21 backend pipeline
-    if (projection?.lines) {
+    // 4. Server-rendered Overview Density Tiles (Option 4: zoomed-out LOD) OR Full Projected Lines
+    if (overview && overview.tiles.length > 0) {
+      ctx.save();
+      const grid = Math.max(1, overview.gridResolution || 10);
+      let maxBinCount = 1;
+      for (const tile of overview.tiles) {
+        for (const bin of tile.bins) {
+          if (bin[2] > maxBinCount) maxBinCount = bin[2];
+        }
+      }
+
+      for (const tile of overview.tiles) {
+        const cs = tile.maxX - tile.minX;
+        const cellWorld = cs / grid;
+        const cellW = Math.max(1, cellWorld * camera.zoom);
+        const cellH = Math.max(1, cellWorld * camera.zoom);
+
+        // Density bins (no flickering as zoom changes)
+        for (const [gx, gy, count] of tile.bins) {
+          const intensity = Math.min(1, Math.log1p(count) / Math.log1p(maxBinCount));
+          const wx = tile.minX + gx * cellWorld;
+          const wy = tile.minY + (gy + 1) * cellWorld;
+          const p = worldToScreen(wx, wy, w, h);
+          ctx.fillStyle = tile.color || '#38bdf8';
+          ctx.globalAlpha = 0.14 + intensity * 0.56;
+          ctx.fillRect(p.sx, p.sy, cellW + 0.5, cellH + 0.5);
+        }
+
+        // Major skeleton lines stay crisp on top of density cells
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = tile.color || '#e2e8f0';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (const [x1, y1, x2, y2] of tile.majorLines) {
+          const p1 = worldToScreen(x1, y1, w, h);
+          const p2 = worldToScreen(x2, y2, w, h);
+          ctx.moveTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+        }
+        ctx.stroke();
+
+        // Optional chunk bounds in overview mode
+        if (showChunks) {
+          const tl = worldToScreen(tile.minX, tile.maxY, w, h);
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tl.sx, tl.sy, cs * camera.zoom, cs * camera.zoom);
+          ctx.setLineDash([]);
+        }
+      }
+      ctx.restore();
+    } else if (projection?.lines) {
       ctx.save();
       ctx.lineCap = 'round';
       for (const l of projection.lines) {
@@ -199,6 +257,42 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
             ctx.fillRect(gx - 3.5, gy - 3.5, 7, 7);
             ctx.strokeRect(gx - 3.5, gy - 3.5, 7, 7);
           }
+        }
+      }
+      ctx.restore();
+    }
+
+    // 4b. Optimistic pending / retrying / failed lines (always kept visible on canvas!)
+    if (pendingLines.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (const pl of pendingLines) {
+        const p1 = worldToScreen(pl.x1, pl.y1, w, h);
+        const p2 = worldToScreen(pl.x2, pl.y2, w, h);
+        const stroke =
+          pl.status === 'failed'
+            ? '#ef4444'
+            : pl.status === 'retrying'
+              ? '#f59e0b'
+              : pl.color || '#38bdf8';
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = pl.status === 'failed' ? 2.4 : 1.8;
+        ctx.setLineDash(pl.status === 'failed' ? [6, 3] : [5, 4]);
+        ctx.globalAlpha = pl.status === 'pending' ? 0.85 : 0.95;
+        ctx.beginPath();
+        ctx.moveTo(p1.sx, p1.sy);
+        ctx.lineTo(p2.sx, p2.sy);
+        ctx.stroke();
+
+        // Small status dot at midpoint for failed/retrying lines
+        if (pl.status === 'failed' || pl.status === 'retrying') {
+          ctx.setLineDash([]);
+          const mx = (p1.sx + p2.sx) * 0.5;
+          const my = (p1.sy + p2.sy) * 0.5;
+          ctx.fillStyle = stroke;
+          ctx.beginPath();
+          ctx.arc(mx, my, 3.5, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
       ctx.restore();
@@ -437,7 +531,7 @@ export const CadCanvas: React.FC<CadCanvasProps> = ({
       ctx.fillText(snap.type, sp.sx + 10, sp.sy - 8);
       ctx.restore();
     }
-  }, [projection, camera, mode, showGrid, showChunks, ortho, selectedIds, lineAnchor, dimAnchor, cursorWorld, snap, dragBox]);
+  }, [projection, overview, pendingLines, camera, mode, showGrid, showChunks, ortho, selectedIds, lineAnchor, dimAnchor, cursorWorld, snap, dragBox]);
 
   const handleMouse = (
     e: React.MouseEvent<HTMLCanvasElement>,

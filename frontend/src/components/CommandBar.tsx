@@ -97,9 +97,19 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               <span className="status-metric" title="Projected lines rendered / total lines in drawing">
                 Lines <strong>{telemetry.projectedLines}/{telemetry.totalLines}</strong>
               </span>
-              <span className="status-metric" title="Backend Java projection + clipping latency">
+              <span className="status-metric" title="Backend Java projection or local IDB projection latency">
                 Proj <strong>{telemetry.projectionMs.toFixed(1)}ms</strong>
               </span>
+              {telemetry.idbCached !== undefined && (
+                <span className="status-metric" title="IndexedDB temporary chunk cache (hits / misses / cached chunks)">
+                  IDB <strong>{telemetry.idbHits ?? 0}H/{telemetry.idbMisses ?? 0}M ({telemetry.idbCached})</strong>
+                </span>
+              )}
+              {telemetry.overviewMode && (
+                <span className="status-metric" style={{ color: '#fbbf24' }} title="Zoomed-out server summary overview tiles active">
+                  LOD <strong>OVERVIEW</strong>
+                </span>
+              )}
             </>
           )}
           <span className="status-metric" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
